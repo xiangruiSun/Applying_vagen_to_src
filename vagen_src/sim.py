@@ -46,6 +46,7 @@ class SRCSim:
         camera_topic: Optional[str] = "/ambf/env/cameras/cameraL/ImageData/compressed",
         image_size: Tuple[int, int] = (448, 336),
         flip_image: bool = False,
+        env: Any = None,
     ):
         """
         Args:
@@ -60,16 +61,23 @@ class SRCSim:
         self.angle_error = float(angle_error)
         self.max_low_level_steps = int(max_low_level_steps)
 
-        env_cls = load_surgicai_env_class(self.task)
         threshold = np.array([self.trans_error, np.deg2rad(self.angle_error)], dtype=np.float32)
-        self.env = env_cls(
-            seed=None,
-            render_mode=None,
-            reward_type="sparse",
-            threshold=threshold,
-            max_episode_step=self.max_low_level_steps,
-            step_size=STEP_SIZE,
-        )
+        if env is not None:
+            # A ready-made env with SurgicAI's interface (vagen_src/surrogate.py): the
+            # same SRCSim / SRCEnv code then runs without AMBF.
+            self.env = env
+            self.env.step_size = STEP_SIZE
+            self.env.threshold_trans, self.env.threshold_angle = float(threshold[0]), float(threshold[1])
+        else:
+            env_cls = load_surgicai_env_class(self.task)
+            self.env = env_cls(
+                seed=None,
+                render_mode=None,
+                reward_type="sparse",
+                threshold=threshold,
+                max_episode_step=self.max_low_level_steps,
+                step_size=STEP_SIZE,
+            )
 
         self.camera = None
         if camera_topic:
@@ -118,13 +126,28 @@ class SRCSim:
     # Core operations
     # ------------------------------------------------------------------
 
-    def reset(self, seed: int, expert_start: bool = False) -> Dict[str, Any]:
+    def reset(
+        self,
+        seed: int,
+        expert_start: bool = False,
+        needle_noise_scale: float = 1.0,
+        start_jitter_mm: float = 0.0,
+        start_jitter_deg: float = 0.0,
+        trans_tol_mm: Optional[float] = None,
+        angle_tol_deg: Optional[float] = None,
+    ) -> Dict[str, Any]:
         """Start an episode.
 
         expert_start=True starts where SurgicAI's expert demonstrations start: the arm at
         the env's initial pose (which every reset already does) and the needle at its
         nominal pose, i.e. SurgicAI's needle randomisation switched off for this reset.
         `start_error()` reports how far the result is from a recorded expert start.
+
+        Distribution-shift knobs (all off by default, used by the generalisation suite):
+        `needle_noise_scale` multiplies SurgicAI's needle noise range; `start_jitter_*`
+        moves the arm's start pose by a uniform per-axis offset (SurgicAI always starts
+        it at the same pose); `trans_tol_mm` / `angle_tol_deg` replace the success
+        thresholds for this episode.
         """
         # SurgicAI's Approach/Place envs draw needle noise from the global
         # numpy RNG and ignore reset(seed=...), so seed it here.
@@ -132,10 +155,32 @@ class SRCSim:
         random.seed(seed)
         if self._random_range is None:
             self._random_range = np.array(self.env.random_range, dtype=np.float32, copy=True)
-        self.env.random_range = np.zeros_like(self._random_range) if expert_start else self._random_range.copy()
+        scale = 0.0 if expert_start else float(needle_noise_scale)
+        self.env.random_range = self._random_range * scale
+        self.env.threshold_trans = (self.trans_error if trans_tol_mm is None else float(trans_tol_mm) / 10.0)
+        self.env.threshold_angle = float(np.deg2rad(self.angle_error if angle_tol_deg is None else angle_tol_deg))
         self.env.reset(seed=seed)
+        if start_jitter_mm > 0.0 or start_jitter_deg > 0.0:
+            # Own generator: the jitter must not shift SurgicAI's draws for this seed.
+            rng = np.random.default_rng(seed + 777)
+            jitter = np.zeros(7, dtype=np.float32)
+            jitter[0:3] = rng.uniform(-start_jitter_mm, start_jitter_mm, 3) / 1000.0
+            jitter[3:6] = np.deg2rad(rng.uniform(-start_jitter_deg, start_jitter_deg, 3))
+            idx = self.psm_idx - 1
+            self.env.psm_goal_list[idx] = np.asarray(self.env.psm_goal_list[idx], dtype=np.float32) + jitter
+            if hasattr(self.env, "psm_step"):
+                self.env.psm_step(self.env.psm_goal_list[idx], self.psm_idx)
+                time.sleep(0.3)
+            if hasattr(self.env, "_update_observation"):
+                # SurgicAI's policies read env.obs: refresh it for the moved arm.
+                self.env._update_observation(self.env.psm_goal_list[idx])
         self._reset_counters()
         return self.state()
+
+    @property
+    def tolerances(self) -> Tuple[float, float]:
+        """Success thresholds of the current episode in (mm, deg)."""
+        return float(self.env.threshold_trans) * 10.0, float(np.degrees(self.env.threshold_angle))
 
     def start_error(self, expert_first_state: Dict[str, Any]) -> Dict[str, float]:
         """Largest per-axis gap between the current state and an expert start (mm, deg)."""

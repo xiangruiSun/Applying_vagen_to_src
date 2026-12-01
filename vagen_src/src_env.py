@@ -22,6 +22,10 @@ from vagen.envs import GymImageEnv
 
 from .parse import VALID_FORMATS, parse_primitives, parse_response
 from .prompt import (
+    OBS_MODES,
+    PROMPT_VARIANTS,
+    REASON_MODES,
+    REASON_SECTIONS,
     compact_observation_text,
     compact_system_prompt,
     get_format_instruction,
@@ -29,7 +33,7 @@ from .prompt import (
     system_prompt,
 )
 from .sim import SRCSim
-from .state_reward import JAW_OPEN_THRESHOLD, StateRewardConfig, instructions as state_reward_instructions, score_turn
+from .state_reward import JAW_OPEN_THRESHOLD, TAGS, StateRewardConfig, parse_state, true_state, instructions as state_reward_instructions, score_turn
 from .expert_rag import ExpertIndex, default_expert_path
 from .tasks import TASK_INSTRUCTIONS
 
@@ -54,6 +58,20 @@ class SRCEnvConfig:
     # README), so the gap is only reported in the reset info.
     expert_start_check_target: bool = False
     rag_hint: bool = False
+    # Compact world-model prompts (prompt.py): what the observation shows and which
+    # state descriptions the reply carries before the answer.
+    obs_mode: str = "offset"            # offset | pose
+    reason: str = "none"                # none | se | tp | wm
+    prompt_variant: str = "default"     # default | p1 | p2 | p3 | heldout
+    obs_decimals: int = 1
+    # Distribution shifts for the generalisation suite (sim.py: SRCSim.reset).
+    needle_noise_scale: float = 1.0
+    start_jitter_mm: float = 0.0
+    start_jitter_deg: float = 0.0
+    trans_tol_mm: Optional[float] = None
+    angle_tol_deg: Optional[float] = None
+    obs_noise_mm: float = 0.0           # Gaussian noise on every displayed position / angle
+    obs_noise_deg: float = 0.0
     rag_lookahead: int = 15             # expert low-level steps covered by one hint
     rag_expert_path: str = ""           # default: SurgicAI's Expert_traj/<Task>/all_episodes_merged.pkl
     # False: execute a salvageable <answer> even if the response is malformed
@@ -112,8 +130,20 @@ class SRCEnv(GymImageEnv):
             rot_zero_deg=self.cfg.state_rot_zero_deg,
             score_base=self.cfg.state_score_base,
         )
-        if self.state_reward.enabled and self.cfg.prompt_format != "wm":
-            raise ValueError("state rewards score <perception>/<prediction>; set prompt_format: wm")
+        if self.cfg.obs_mode not in OBS_MODES or self.cfg.reason not in REASON_MODES:
+            raise ValueError(f"obs_mode must be in {OBS_MODES} and reason in {REASON_MODES}")
+        if self.cfg.prompt_variant not in PROMPT_VARIANTS:
+            raise ValueError(f"prompt_variant must be in {PROMPT_VARIANTS}")
+        self.sections = REASON_SECTIONS[self.cfg.reason] if self.cfg.prompt_format == "compact" else ()
+        if self.cfg.prompt_format == "wm":
+            scored = ("perception", "prediction")
+        else:
+            scored = self.sections
+        missing = [n for n in self.state_reward.enabled if TAGS[n] not in scored]
+        if missing:
+            raise ValueError(f"state rewards {missing} score sections this prompt does not ask for "
+                             "(prompt_format: wm, or compact with reason: se | tp | wm)")
+        self._noise_rng = None
         self.expert = None
         if self.cfg.rag_hint:
             if self.cfg.prompt_format != "compact":
@@ -139,12 +169,23 @@ class SRCEnv(GymImageEnv):
             hint = ""
             if self.expert is not None:
                 hint = str(self.expert.query(offset, st["jaw"], self.cfg.max_move_mm, self.cfg.max_rotate_deg))
+            grip, target = list(st["gripper_pose"][:6]), list(st["target_pose"][:6])
+            if self._noise_rng is not None:
+                # Sensor noise on what is displayed; rewards and metrics use the true state.
+                sd = [self.cfg.obs_noise_mm] * 3 + [self.cfg.obs_noise_deg] * 3
+                target = [t + float(self._noise_rng.normal(0.0, s)) if s > 0 else t for t, s in zip(target, sd)]
+                offset = [t - c for c, t in zip(grip, target)]
             obs_str = compact_observation_text(
                 offset=offset,
                 jaw_open=st["jaw"] > JAW_OPEN_THRESHOLD,
                 valid_actions=None if init else (valid_actions or []),
                 expert_hint=hint,
                 action_sep=self.cfg.action_sep,
+                obs_mode=self.cfg.obs_mode,
+                variant=self.cfg.prompt_variant,
+                gripper_pose=grip,
+                target_pose=target,
+                decimals=self.cfg.obs_decimals,
             )
             if vision:
                 obs_str = ph + "\n" + obs_str
@@ -176,8 +217,21 @@ class SRCEnv(GymImageEnv):
     # ------------------------------------------------------------------
 
     def _sync_reset(self, seed: int) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        st = self.sim.reset(seed, expert_start=self.cfg.expert_start)
-        info: Dict[str, Any] = {"seed": seed, **_episode_info(st)}
+        st = self.sim.reset(
+            seed,
+            expert_start=self.cfg.expert_start,
+            needle_noise_scale=self.cfg.needle_noise_scale,
+            start_jitter_mm=self.cfg.start_jitter_mm,
+            start_jitter_deg=self.cfg.start_jitter_deg,
+            trans_tol_mm=self.cfg.trans_tol_mm,
+            angle_tol_deg=self.cfg.angle_tol_deg,
+        )
+        if self.cfg.obs_noise_mm > 0.0 or self.cfg.obs_noise_deg > 0.0:
+            import numpy as np
+
+            self._noise_rng = np.random.default_rng(seed + 555)
+        info_state = true_state(st)
+        info: Dict[str, Any] = {"seed": seed, **_episode_info(st), "offset": info_state["position"] + info_state["orientation"]}
         if self.cfg.expert_start:
             index = self.expert or _expert_index(
                 self.cfg.rag_expert_path or default_expert_path(self.sim.task), self.cfg.rag_lookahead
@@ -198,6 +252,7 @@ class SRCEnv(GymImageEnv):
             action_sep=self.cfg.action_sep,
             max_actions=self.cfg.max_actions_per_step,
             strict_format=self.cfg.strict_format,
+            sections=self.sections,
         )
         prims, all_valid = parse_primitives(parsed["actions"])
         before = self.sim.state()
@@ -235,6 +290,16 @@ class SRCEnv(GymImageEnv):
         info: Dict[str, Any] = {k: v for k, v in parsed.items() if k != "llm_raw_response"}
         info.update(_episode_info(after))
         info.update({f"state_reward/{name}": float(v) for name, v in state_scores.items()})
+        # World-model bookkeeping for offline metrics: the true offset around the turn and
+        # what the agent said it was / would be (None where a section is absent).
+        tb, ta = true_state(before), true_state(after)
+        info["wm"] = {
+            "offset_before": tb["position"] + tb["orientation"], "jaw_before": tb["jaw"],
+            "offset_after": ta["position"] + ta["orientation"], "jaw_after": ta["jaw"],
+            "perception": parse_state(parsed.get("perception")) if parsed.get("perception") else None,
+            "prediction": parse_state(parsed.get("prediction")) if parsed.get("prediction") else None,
+            "executed": valid_actions,
+        }
         info["metrics"] = {
             "turn_metrics": {
                 "action_is_valid": action_ok,
@@ -257,6 +322,9 @@ class SRCEnv(GymImageEnv):
         return await loop.run_in_executor(self.sim.executor, fn, *args)
 
     async def system_prompt(self) -> Dict[str, Any]:
+        return self.sync_system_prompt()
+
+    def sync_system_prompt(self) -> Dict[str, Any]:
         if self.cfg.prompt_format == "compact":
             return {
                 "obs_str": compact_system_prompt(
@@ -265,10 +333,13 @@ class SRCEnv(GymImageEnv):
                     action_sep=self.cfg.action_sep,
                     max_move_mm=self.cfg.max_move_mm,
                     max_rotate_deg=self.cfg.max_rotate_deg,
-                    trans_tol_mm=self.sim.trans_error * 10.0,
-                    angle_tol_deg=self.sim.angle_error,
+                    trans_tol_mm=self.sim.trans_error * 10.0 if self.cfg.trans_tol_mm is None else self.cfg.trans_tol_mm,
+                    angle_tol_deg=self.sim.angle_error if self.cfg.angle_tol_deg is None else self.cfg.angle_tol_deg,
                     needs_jaw_close=self.sim.needs_jaw_close,
                     expert_hint=self.expert is not None,
+                    obs_mode=self.cfg.obs_mode,
+                    reason=self.cfg.reason,
+                    variant=self.cfg.prompt_variant,
                 )
             }
         extra = state_reward_instructions(tuple(self.state_reward.enabled))
@@ -321,4 +392,5 @@ def _episode_info(st: Dict[str, Any]) -> Dict[str, Any]:
         "traj_length_mm": float(st["traj_length_mm"]),
         "trans_error_mm": float(st["trans_error_mm"]),
         "angle_error_deg": float(st["angle_error_deg"]),
+        "jaw_closed": bool(st["jaw"] <= JAW_OPEN_THRESHOLD),
     }

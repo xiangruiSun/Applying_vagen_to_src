@@ -1,0 +1,32 @@
+{
+ "name": "oracle",
+ "model": "oracle",
+ "obs_mode": "offset",
+ "reason": "none",
+ "conditions": {
+  "id": {
+   "episodes": 30,
+   "successes": 30,
+   "success": 1.0,
+   "ci_lo": 0.8864829086095221,
+   "ci_hi": 1.0,
+   "turns": 3.0,
+   "steps": 77.03333333333333,
+   "traj_mm": 49.754748660326,
+   "spl": 1.0,
+   "premature_close": 0.0,
+   "format": 1.0,
+   "final_trans_mm_fail": NaN,
+   "se_acc": null,
+   "se_mae_mm": null,
+   "se_mae_deg": null,
+   "tp_acc": null,
+   "tp_acc_t2": null,
+   "tp_mae_mm": null,
+   "tp_mae_deg": null,
+   "consistency": null,
+   "faithful": null,
+   "seconds": 134.87003898620605
+  }
+ }
+}
