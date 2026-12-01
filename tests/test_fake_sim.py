@@ -444,3 +444,73 @@ def test_expert_start_removes_needle_noise_and_checks_the_start(tmp_path):
     assert info["expert_start_error"]["target_pose_mm"] == pytest.approx(5.0, abs=1e-3)
     with pytest.raises(RuntimeError):
         asyncio.run(reset(expert(0.5), expert_start_check_target=True))
+
+
+# ---------------------------------------------------------------------------
+# Surrogate, oracle, compact world-model prompts (2026-12-01)
+# ---------------------------------------------------------------------------
+
+def _surrogate_env(**cfg):
+    from vagen_src.src_env import SRCEnv
+    from vagen_src.surrogate import make_surrogate_sim
+
+    base = {"task": "approach", "render_mode": "text", "prompt_format": "compact"}
+    return SRCEnv({**base, **cfg}, sim=make_surrogate_sim("approach"))
+
+
+def test_surrogate_is_seeded_and_the_oracle_solves_it():
+    from vagen_src import oracle
+
+    for cfg in ({}, {"obs_mode": "pose", "reason": "wm", "prompt_variant": "heldout"},
+                {"max_move_mm": 6.0, "max_rotate_deg": 9.0, "needle_noise_scale": 2.0}):
+        env = _surrogate_env(**cfg)
+        first, _ = env._sync_reset(123)
+        again, _ = env._sync_reset(123)
+        assert first["obs_str"] == again["obs_str"]
+        obs, done, info = first["obs_str"], False, {}
+        for _ in range(20):
+            reply = oracle.reply(obs, cfg.get("max_move_mm", 20.0), cfg.get("max_rotate_deg", 30.0), cfg.get("reason", "none"))
+            o, _, done, info = env._sync_step(reply)
+            assert info["format_correct"], reply
+            obs = o["obs_str"]
+            if done:
+                break
+        assert info["success"]
+
+
+def test_oracle_closes_only_when_the_motion_is_not_clipped():
+    from vagen_src import oracle
+
+    far = "Offset: position (30.0, 0.0, 0.0) mm, orientation (0.0, 0.0, 0.0) deg, jaw open"
+    near = "Offset: position (3.0, 0.0, 0.0) mm, orientation (0.0, 0.0, 0.0) deg, jaw open"
+    assert oracle.reply(far) == "<answer>move(20.0, 0.0, 0.0)</answer>"
+    assert oracle.reply(near) == "<answer>move(3.0, 0.0, 0.0)|gripper(close)</answer>"
+    wm = oracle.reply(far, reason="wm")
+    assert "<prediction>offset position (10.0, 0.0, 0.0) mm, orientation (0.0, 0.0, 0.0) deg, jaw open</prediction>" in wm
+
+
+def test_world_model_sections_are_scored_in_the_compact_prompt():
+    from vagen_src import oracle
+
+    env = _surrogate_env(obs_mode="pose", reason="wm", state_estimation_reward=0.15, transition_prediction_reward=0.15)
+    obs, _ = env._sync_reset(5)
+    env._sync_step(oracle.reply(obs["obs_str"], reason="wm"))          # turn 1: SurgicAI switches the goal
+    obs2, _, _, info = env._sync_step("<answer>move(0.0, 0.0, 0.0)</answer>")
+    assert not info["format_correct"]                                    # sections missing
+    env = _surrogate_env(obs_mode="pose", reason="wm", state_estimation_reward=0.15, transition_prediction_reward=0.15)
+    obs, _ = env._sync_reset(5)
+    o, _, _, _ = env._sync_step(oracle.reply(obs["obs_str"], reason="wm"))
+    _, _, _, info = env._sync_step(oracle.reply(o["obs_str"], reason="wm"))
+    assert info["state_reward/state_estimation"] > 0.14
+    assert info["wm"]["perception"]["position"] is not None
+
+
+def test_default_compact_prompt_is_the_wording_the_checkpoints_were_trained_on():
+    from vagen_src.prompt import compact_observation_text, compact_system_prompt
+
+    text = compact_system_prompt("T", 3, "|", 20, 30, 5, 30, True)
+    assert text.endswith("Offset: position (8.0, 5.5, -10.0) mm, orientation (5.0, -3.0, 5.0) deg, jaw open\n"
+                         "<answer>move(8.0, 5.5, -10.0)|rotate(5.0, -3.0, 5.0)|gripper(close)</answer>")
+    assert "Reply with only <answer>...</answer>." in text
+    assert compact_observation_text([1, 2, 3, 4, 5, 6], True) == \
+        "Offset: position (1.0, 2.0, 3.0) mm, orientation (4.0, 5.0, 6.0) deg, jaw open"

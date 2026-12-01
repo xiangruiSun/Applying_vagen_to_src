@@ -72,6 +72,73 @@ What was run, and what differs from the commands below:
 - The two evaluated models are in [`checkpoints/`](checkpoints) through Git LFS
   (`git lfs pull`); optimizer states and the other checkpoints are not in the repository.
 
+## Generalisation and world-model study (2026-12-01)
+
+Full report with every table: [`results/generalization/REPORT.md`](results/generalization/REPORT.md)
+(per-condition grids in `tables.md`, every turn of every episode in `*.episodes.jsonl`,
+camera recordings in `media/`). All of it is on the `approach` subtask.
+
+**What was done**
+
+1. **A shift suite** (`vagen_src/suite.py`): SurgicAI's own reset distribution plus 12 shifts
+   -- needle noise x2 / x3, arm start jitter, per-turn limits 12/18, 6/9 and 40/60, tight
+   tolerance, observation noise, two-decimal numbers, a held-out prompt wording, a
+   combination, and far targets. `SRCSim.reset` / `SRCEnvConfig` gained the knobs.
+2. **A kinematic surrogate of the approach scene** (`vagen_src/surrogate.py`), fitted to
+   300 recorded AMBF episodes and checked on held-out seeds (0.3-0.9 mm at reset, 0.7-1.8 mm
+   after three open-loop turns). The same seed is the same episode in both, and the same
+   `SRCEnv` code runs on it, about 600 episodes per second.
+3. **Compact world-model prompts** (`vagen_src/prompt.py`): `obs_mode` (offset | pose),
+   `reason` (none | se | tp | wm: `<perception>` / `<prediction>` before the answer, scored
+   by `state_reward.py`) and `prompt_variant` (default, three training paraphrases, one
+   held out). The default prompt is byte-identical to the one the checkpoints were trained on.
+4. **An oracle and metrics** (`vagen_src/{oracle,metrics,runner}.py`): success with Wilson
+   intervals, turns, SPL, jaw closed away from the target, state-estimation and
+   transition-prediction accuracy, consistency of the prediction with the agent's own
+   perception and action.
+5. **Five supervised arms** trained on the surrogate (`scripts/train_sft.py`,
+   `scripts/run_ablation.sh`): offset vs pose observation, approach scene vs domain
+   randomisation, with and without the world-model sections. Checkpoints in `checkpoints/`.
+6. **Evaluation** of the oracle, the untrained model with and without the hint, both GRPO
+   checkpoints of 2026-11-25 and the five arms on the suite (surrogate, 150-300 episodes
+   per cell); the key ones in AMBF (30 per cell); SurgicAI `BC` and `TD3_HER_BC` under the
+   reset shifts in AMBF (50 per cell).
+7. **Ablation of the trained RAG model** without retraining: hint removed, lookahead 5 /
+   15 / 30, the `compact` checkpoint given the hint.
+8. **Case studies and recordings**: why the untrained model fails, SurgicAI's goal switch at
+   the first step, the roll/pitch/yaw wrap-around at x3 noise, how the GRPO checkpoints
+   spend their turns; six AMBF camera videos with frame sheets (`scripts/record_case_videos.py`).
+
+**Main results** (success %, surrogate)
+
+| policy | id | needle x3 | limits 6/9 | held-out wording | far targets | turns (id) |
+|---|---|---|---|---|---|---|
+| oracle | 100 | 96 | 100 | 100 | 100 | 2.75 |
+| untrained, compact | 62 | 33 | 7 | 100 | 6 | 1.96 |
+| untrained + hint | 100 | 97 | 99 | 100 | 99 | 2.01 |
+| GRPO compact (step 30) | 100 | 79 | 78 | 100 | 83 | 4.49 |
+| GRPO rag (step 60) | 100 | 95 | 100 | 100 | 96 | 4.77 |
+| supervised, offset obs, approach scene only | 100 | 97 | 100 | 100 | 100 | 2.73 |
+| supervised, pose obs, approach scene only | 100 | 95 | 100 | 100 | 43 | 2.74 |
+| supervised, pose obs, domain randomised | 100 | 97 | 100 | 100 | 99 | 2.79 |
+| supervised, pose obs + world model, randomised | 100 | 97 | 100 | 100 | 100 | 2.73 |
+
+- The offset observation generalises by construction; the pose observation needs domain
+  randomisation (43% -> 99% on far targets).
+- `rag` is the more robust GRPO checkpoint, but RAG training did not improve on the
+  untrained model with the hint, and both GRPO checkpoints take 4.5-4.8 turns where 2.7
+  suffice (return correlates 0.9 with turns among successful episodes).
+- The world-model sections are accurate (state estimation 96% of turns, prediction 98%
+  from turn 2) and did not change success on this task. Turn-1 prediction is 0% because
+  SurgicAI switches the goal at the first step.
+- In AMBF at x3 needle noise: SurgicAI BC 90%, TD3+HER+BC 68% (50 episodes); the supervised
+  policies 30/30.
+
+**Not done:** a model trained with RAG and the world-model sections together; the GRPO
+reward ablation for the long episodes (`scripts/train_grpo_surrogate.py` is written and has
+not completed a training step); more than one seed per arm; trained models on other
+subtasks (oracle only: `regrasp` 30/30, `pullout` 30/30, `place` fails at reset in SurgicAI).
+
 ## Status and how to continue on a new machine (2026-11-25)
 
 **Where the work stands**

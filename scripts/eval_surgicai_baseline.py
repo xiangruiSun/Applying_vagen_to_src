@@ -71,6 +71,8 @@ def main() -> None:
     p.add_argument("--seeds_from", default="", help="eval yaml whose envs[0].seed_list is reused")
     p.add_argument("--seed_start", type=int, default=20000)
     p.add_argument("--num_episodes", type=int, default=100)
+    p.add_argument("--condition", default="id",
+                   help="a shift of vagen_src/suite.py that changes the reset (id, needle_x2, needle_x3, start_jitter, tol_tight)")
     p.add_argument("--out_dir", default=os.path.join(REPO_ROOT, "results", "baseline"))
     args = p.parse_args()
 
@@ -87,9 +89,15 @@ def main() -> None:
     policy = load_policy(sim.task, args.algorithm, args.model_path, env=sim.env)
     seeds = read_seeds(args)
 
+    from vagen_src.suite import CONDITIONS
+
+    reset_keys = ("needle_noise_scale", "start_jitter_mm", "start_jitter_deg", "trans_tol_mm", "angle_tol_deg")
+    shift = CONDITIONS[args.condition]["cfg"]
+    if any(k not in reset_keys for k in shift):
+        raise SystemExit(f"condition {args.condition} changes the language interface, which these policies do not have")
     episodes = []
     for i, seed in enumerate(seeds):
-        sim.reset(seed)
+        sim.reset(seed, **shift)
         t0 = time.time()
         while not sim.done:
             sim.low_level_step(policy(sim.env.obs))
@@ -108,9 +116,10 @@ def main() -> None:
               f"steps={st['low_level_steps']} running_success={n_succ / len(episodes):.2%}", flush=True)
 
     os.makedirs(args.out_dir, exist_ok=True)
-    out = os.path.join(args.out_dir, f"{sim.task}_{args.algorithm}.json")
+    suffix = "" if args.condition == "id" else f"_{args.condition}"
+    out = os.path.join(args.out_dir, f"{sim.task}_{args.algorithm}{suffix}.json")
     with open(out, "w") as f:
-        json.dump({"method": f"SurgicAI-{args.algorithm}", "task": sim.task,
+        json.dump({"method": f"SurgicAI-{args.algorithm}", "task": sim.task, "condition": args.condition,
                    "trans_error": args.trans_error, "angle_error": args.angle_error,
                    "max_low_level_steps": args.max_low_level_steps, "episodes": episodes}, f, indent=2)
     print(f"Saved {out}")

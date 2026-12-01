@@ -5,6 +5,8 @@ __pycache__/
 results/*
 !results/.gitkeep
 !results/approach_20261125/
+!results/generalization/
+results/generalization/logs/
 exps/
 wandb/
 outputs/

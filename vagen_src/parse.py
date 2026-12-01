@@ -48,6 +48,7 @@ def parse_response(
     action_sep: str = "|",
     max_actions: int = 3,
     strict_format: bool = False,
+    sections: Tuple[str, ...] = (),
 ) -> Dict[str, Any]:
     """Extract reasoning fields and the raw action strings from an LLM response.
 
@@ -68,7 +69,8 @@ def parse_response(
     elif prompt_format == "free_think":
         sec = parse_free_think_sections(response)
     elif prompt_format == "compact":
-        sec = parse_answer_sections(_EMPTY_THINK_RE.sub("", response))
+        body = _EMPTY_THINK_RE.sub("", response)
+        sec = parse_compact_sections(body, sections) if sections else parse_answer_sections(body)
     else:
         raise ValueError(f"Unknown prompt_format: {prompt_format}. Valid: {VALID_FORMATS}")
 
@@ -84,6 +86,33 @@ def parse_response(
     if format_correct or (not strict_format and sec.answer):
         result["actions"] = split_actions(sec.answer, action_sep, max_actions)
     return result
+
+
+@dataclass
+class _Sections:
+    perception: str = ""
+    reasoning: str = ""
+    prediction: str = ""
+    answer: str = ""
+    format_correct: bool = False
+
+
+def parse_compact_sections(body: str, sections: Tuple[str, ...]) -> _Sections:
+    """Compact world-model reply: the requested sections in order, then <answer>.
+
+    Strictly correct only if the whole reply is exactly those tags; otherwise whatever
+    sections can be found are returned for salvage, without format credit.
+    """
+    tags = tuple(sections) + ("answer",)
+    strict = re.compile(r"^\s*" + r"\s*".join(rf"<{t}>(.*?)</{t}>" for t in tags) + r"\s*$", re.DOTALL)
+    m = strict.match(body)
+    if m:
+        return _Sections(format_correct=True, **{t: m.group(i + 1).strip() for i, t in enumerate(tags)})
+    found = {}
+    for t in ("perception", "prediction", "answer"):
+        mm = re.search(rf"<{t}>(.*?)</{t}>", body, re.DOTALL)
+        found[t] = mm.group(1).strip() if mm else ""
+    return _Sections(**found)
 
 
 def parse_primitive(action_str: str) -> Optional[Primitive]:
