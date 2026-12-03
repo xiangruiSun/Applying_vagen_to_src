@@ -6,6 +6,7 @@ results/*
 !results/.gitkeep
 !results/approach_20261125/
 !results/generalization/
+!results/figures/
 results/generalization/logs/
 exps/
 wandb/
