@@ -1,0 +1,562 @@
+\documentclass{article}
+
+% NeurIPS 2024 style. Options: [final] shows the author, [preprint] drops the venue
+% footer, no option gives the anonymous submission layout with line numbers.
+\PassOptionsToPackage{numbers,sort&compress}{natbib}
+\usepackage[final]{neurips_2024}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[colorlinks=true,allcolors=blue]{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsfonts}
+\usepackage{amsmath}
+\usepackage{nicefrac}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{graphicx}
+
+% figures/ inside an Overleaf upload, ../results/figures/ inside the repository
+\graphicspath{{figures/}{../results/figures/}}
+
+\newcommand{\cond}[1]{\texttt{#1}}
+\newcommand{\code}[1]{\texttt{#1}}
+
+\title{A Small Language Model as a Mid-Level Policy for Surgical Needle Approach: Applying VAGEN to the Surgical Robotics Challenge}
+
+\author{%
+  Xiangrui Sun \And Jiankun Wang
+  % add under each name:  \\ Department \\ University \\ \texttt{email}
+}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We apply VAGEN, a framework for training language-model agents with multi-turn reinforcement learning, to the
+needle \emph{approach} subtask of the Surgical Robotics Challenge, and compare the result with the
+state-based policies shipped with SurgicAI. The agent is a 0.6-billion-parameter language model (Qwen3-0.6B)
+that reads the scene as text and answers with up to three motion primitives per turn. Trained with GRPO in the
+AMBF simulator, it goes from 49\% to 100\% success on 100 random needle poses, matching SurgicAI's behaviour
+cloning and TD3+HER+BC policies with trajectories less than half as long. We then ask how far that result
+carries. A suite of twelve distribution shifts, a kinematic surrogate of the simulator that runs about 600
+episodes per second, and five supervised policies trained on oracle labels separate the effect of each design
+choice. Showing the model the gripper-to-target offset, rather than both poses, is what makes the policy
+generalise (100\% against 43\% on far targets); domain randomisation closes that gap for the pose observation
+(99\%). A retrieved expert hint gives the untrained model 97--100\% success on every shift, and GRPO training
+with the hint did not improve on it. Both GRPO policies take 4.5--4.8 turns where 2.7 suffice, and their
+return correlates 0.9 with episode length. Writing a state estimate and a prediction before the action is
+accurate (96\% and 98\% of turns) but did not change success on this task. At three times the needle noise in
+AMBF, the supervised language-model policies succeed in 30 of 30 episodes, against 90\% and 68\% for the two
+SurgicAI policies. All results are for one subtask and one training seed per policy.
+\end{abstract}
+
+% =====================================================================
+\section{Introduction}
+
+Learning-based control for robot-assisted surgery is usually studied with policies that map a low-dimensional
+state to joint or Cartesian increments. SurgicAI~\cite{wu2024surgicai} provides such policies for the suturing
+subtasks of the Surgical Robotics Challenge~\cite{munawar2022src}: behaviour cloning (BC) and
+TD3~\cite{fujimoto2018td3} with hindsight experience replay~\cite{andrychowicz2017her} and a BC term
+(TD3+HER+BC). These policies are small and fast, but each is tied to the observation vector, the reset
+distribution and the action scale it was trained with.
+
+Language models offer a different interface. A policy that reads a description of the scene and writes an
+action can be given new limits, new tolerances or a hint in its prompt without changing its architecture.
+VAGEN~\cite{wang2025vagen} trains such agents with multi-turn reinforcement learning and asks the model to
+reason as a world model: to state what it perceives and to predict the result of its action before acting.
+Whether this transfers to a continuous-control surgical task, on a single workstation GPU, is
+the question of this project.
+
+We connect VAGEN to SurgicAI's subtask environments in the AMBF simulator~\cite{munawar2019ambf} and study the
+\emph{approach} subtask, in which the gripper of a Patient Side Manipulator must reach the grasp pose on a
+suturing needle. Figure~\ref{fig:overview} gives an overview. The language model acts at a mid level: one
+reply contains up to three primitives (\code{move}, \code{rotate}, \code{gripper}), and an executor expands
+each into SurgicAI's low-level steps. The environment, reset distribution and success test are SurgicAI's own,
+unmodified, so the comparison with its policies is like for like.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{fig01_overview.png}
+  \caption{Overview. Top: the interaction loop. The simulator state is rendered as text, the language model
+  replies with up to three primitives, and an executor turns them into SurgicAI low-level steps. Bottom: the
+  three things this study varies. (A) what the model reads and writes, (B) how it is trained, and (C) how it
+  is evaluated.}
+  \label{fig:overview}
+\end{figure}
+
+The contributions are:
+\begin{itemize}
+  \item \textbf{An integration} of VAGEN with SurgicAI on ROS~2 and AMBF~3.0 that uses both projects
+  unmodified, and a compact text prompt that makes a 0.6B-parameter model trainable on one 16\,GB GPU.
+  \item \textbf{A trained policy} that reaches 100/100 on SurgicAI's evaluation seeds, level with SurgicAI's
+  BC and TD3+HER+BC policies.
+  \item \textbf{A generalisation study}: a suite of twelve shifts, a kinematic surrogate of the simulator
+  checked against AMBF, an oracle, and metrics for efficiency and for the accuracy of the model's stated
+  perception and prediction.
+  \item \textbf{Ablations} of the observation, the training distribution, the world-model sections and the
+  retrieved expert hint, and an analysis of why the GRPO policies take long episodes.
+\end{itemize}
+
+% =====================================================================
+\section{Related Work}
+
+\paragraph{Surgical robot learning.}
+The da Vinci Research Kit~\cite{kazanzides2014dvrk} made the da Vinci arms available for research, and several
+simulators followed. AMBF~\cite{munawar2019ambf} is the dynamics simulator behind the Surgical Robotics
+Challenge~\cite{munawar2022src}, an open suturing environment. SurRoL~\cite{xu2021surrol} offers
+reinforcement-learning tasks for the same robot. SurgicAI~\cite{wu2024surgicai} decomposes suturing into
+subtasks (approach, place, insert, regrasp, pull out), provides gym environments and expert trajectories for
+each, and benchmarks imitation and reinforcement-learning policies. We use its environments and its trained
+policies as the baseline.
+
+\paragraph{Language models as agents and world models.}
+Vision-language-action models such as RT-2~\cite{brohan2023rt2} and OpenVLA~\cite{kim2024openvla} emit robot
+actions as tokens. VAGEN~\cite{wang2025vagen} trains vision-language agents over multiple turns and structures
+the reply into state estimation and transition modelling; it trains with PPO~\cite{schulman2017ppo} and a
+bi-level advantage estimate and reports GRPO~\cite{shao2024deepseekmath} as a baseline. Our runs use GRPO.
+Wang et al.~\cite{wang2024worldsim} measure how accurately a language model predicts the next state of a text
+environment field by field, which is the form our world-model metrics take.
+
+\paragraph{Models of the simulator.}
+Training or evaluating in a learned or analytical model of the environment goes back to
+Dyna~\cite{sutton1991dyna}. MBPO~\cite{janner2019mbpo} limits rollouts to the horizon over which the model can
+be trusted, and Lambert et al.~\cite{lambert2022compounding} study how the error compounds over steps. We
+build a surrogate of the approach scene and report its error after one to three open-loop turns.
+
+\paragraph{Generalisation and domain randomisation.}
+Packer et al.~\cite{packer2018generalization} separate interpolation from extrapolation when testing
+reinforcement-learning agents, and Procgen~\cite{cobbe2020procgen} tests on held-out levels. Domain
+randomisation~\cite{tobin2017dr,openai2019rubik} trains over a range of environment parameters so that the
+test environment falls inside it. Our shift suite follows the first idea and one training arm the second.
+DAgger~\cite{ross2011dagger} labels the states a perturbed policy visits with expert actions; we collect
+supervised data in the same way.
+
+\paragraph{Prompts, retrieval, rewards and numbers.}
+Sclar et al.~\cite{sclar2024sensitivity} show that formatting changes with no semantic content move
+language-model accuracy by tens of points. Retrieval augmentation~\cite{lewis2020rag} has been applied to
+control by REGENT~\cite{sridhar2025regent} and VINN~\cite{pari2022vinn}, which act from the nearest
+demonstrations. Potential-based shaping~\cite{ng1999shaping} gives the condition under which a shaping reward
+leaves the optimal policy unchanged, and DAPO~\cite{yu2025dapo} discusses reward design for language-model
+reinforcement learning. Small language models make arithmetic slips that depend on how numbers are
+tokenised~\cite{singh2024tokenization,yang2025nupa}; we observe such slips in the model's stated offsets.
+
+% =====================================================================
+\section{Methods}
+
+\subsection{Task and environment}
+
+The \emph{approach} subtask starts with a needle lying on the phantom at a random pose and the gripper open at
+SurgicAI's fixed start pose. The episode succeeds when the gripper is within 5\,mm and 30\textdegree{} of the
+grasp pose, SurgicAI's default thresholds, and it ends after 300 low-level steps otherwise. SurgicAI's state is
+$(x, y, z, \text{roll}, \text{pitch}, \text{yaw}, \text{jaw})$.
+
+The simulator side needs ROS and the library versions SurgicAI was written for; the training side needs a
+recent PyTorch stack. The environment therefore runs as a separate HTTP service through VAGEN's built-in
+remote-environment client, and both VAGEN and SurgicAI's environments are used without modification.
+
+\subsection{Mid-level action space}
+
+One reply holds up to three primitives:
+\code{move(dx, dy, dz)} in millimetres, clipped to $\pm 20$\,mm;
+\code{rotate(dr, dp, dy)} in degrees, clipped to $\pm 30$\textdegree; and
+\code{gripper(open)} or \code{gripper(close)}.
+Each primitive is expanded into SurgicAI's low-level actions (1\,mm, 3\textdegree{} and 0.05 jaw per step) and
+executed through SurgicAI's \code{env.step}.
+
+\subsection{Prompt designs}
+
+A first attempt with a vision-language model (Qwen2.5-VL-3B, camera image plus poses) scored 0 of 10 without
+training: the model answered a template instead of using the numbers, and it did not fit on the available GPU
+for training. We therefore use a text-only model, Qwen3-0.6B~\cite{yang2025qwen3}, and a prompt designed for
+it. All angles are roll, pitch and yaw in degrees. Each turn is its own conversation; the only part of a reply
+that reaches the next turn is the executed action, echoed as a \code{Last action:} line.
+Figure~\ref{fig:prompts} shows the four designs on the same turn.
+
+\begin{itemize}
+  \item \textbf{compact.} The observation is the offset from gripper to target, the quantity an action
+  consumes, and the reply is the action alone. Per turn this cut the system prompt from 445 to 316 tokens, the
+  observation from 286 to 114 and the reply from about 154 to 42.
+  \item \textbf{pose.} The observation gives the gripper pose and the target pose, so the model has to
+  subtract.
+  \item \textbf{rag (expert hint).} SurgicAI's 50 expert trajectories for the task are indexed by offset to
+  the goal. Each turn the nearest expert state is retrieved, and the motion that reaches the expert's state a
+  fixed number of low-level steps later (the lookahead, 15 by default) is appended as an \code{Expert hint:}
+  line.
+  \item \textbf{wm (world model).} Following VAGEN, the reply states the offset it perceives in a
+  \code{<perception>} section and the offset it expects after acting in a \code{<prediction>} section, before
+  the \code{<answer>}.
+\end{itemize}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{fig02_prompt_designs.png}
+  \caption{What the model reads and writes under the four prompt designs, on the first turn of the same
+  episode. The replies are the recorded outputs of the corresponding policies.}
+  \label{fig:prompts}
+\end{figure}
+
+\subsection{Reward}
+
+A well-formed answer earns a format reward of 0.1 per turn. Progress is shaped at 0.05 per millimetre and 0.02
+per degree of error reduced, and success earns 10.
+
+\subsection{Training}
+
+\paragraph{GRPO in AMBF.}
+We fine-tune all weights of Qwen3-0.6B with trajectory-level GRPO~\cite{shao2024deepseekmath} in VAGEN, with
+16 episodes per step and a learning rate of $5\times10^{-6}$. Training episodes start from the fixed expert
+start scene with the needle noise off. Two policies were trained: \emph{GRPO compact} (no hint) and
+\emph{GRPO rag} (with the hint).
+
+\paragraph{Supervised fine-tuning on oracle labels.}
+For \emph{approach} the observation contains the answer: an oracle that cancels the displayed offset, clipped
+to the limits, and closes the jaw in the turn that reaches the target solves the task. We label 3000 turns
+with this oracle, visiting states with a noise-perturbed oracle~\cite{ross2011dagger}, and fine-tune for one
+epoch. Five arms vary the observation (offset or pose), the reply (answer only, or with the world-model
+sections) and the data: \emph{narrow} uses the approach scene only, and \emph{DR} randomises start poses,
+goals and action limits~\cite{tobin2017dr}. These arms show what each prompt design can reach when
+optimisation is not the bottleneck.
+
+\subsection{Kinematic surrogate}
+
+One AMBF instance runs less than one episode per second, which makes evaluation over many conditions
+impractical. SurgicAI's step integrates the commanded pose, so at the mid level the transition is
+$\text{offset}' = \text{goal} - (\text{pose} + \operatorname{clip}(\text{action}))$ unless the gripper moves the
+needle. The surrogate implements this, the needle-to-goal geometry fitted to recorded AMBF episodes, and
+SurgicAI's random draws, so that a seed gives the same episode in both. The same environment code runs on top
+of it at about 600 episodes per second.
+
+% =====================================================================
+\section{Experimental Setup}
+
+\paragraph{Hardware and software.}
+One RTX~4080 with 16\,GB, one AMBF~3.0 simulator on ROS~2 Jazzy, VAGEN on verl with an SGLang rollout server.
+
+\paragraph{In-distribution benchmark.}
+All methods are evaluated in AMBF on the same 100 random needle poses with SurgicAI's thresholds and step
+budget. We report success, trajectory length and low-level steps over successful episodes, as SurgicAI does,
+and the number of model turns.
+
+\paragraph{Shift suite.}
+Table~\ref{tab:suite} lists the conditions. \cond{id} is SurgicAI's own reset distribution; each shift changes
+one thing and \cond{combined} changes four. The third column relates each shift to the randomised (DR)
+training data.
+
+\begin{table}[t]
+  \centering
+  \small
+  \caption{The shift suite.}
+  \label{tab:suite}
+  \resizebox{\linewidth}{!}{%
+  \begin{tabular}{@{}lll@{}}
+    \toprule
+    Condition & Change & Relation to DR training \\
+    \midrule
+    \cond{needle\_x2}, \cond{needle\_x3} & needle noise range $\times 2$, $\times 3$ & $\times 2$ covered, $\times 3$ outside \\
+    \cond{start\_jitter} & arm start $\pm 20$\,mm, $\pm 30$\textdegree & covered \\
+    \cond{limit\_12\_18}, \cond{limit\_6\_9} & per-turn limits 12\,mm/18\textdegree, 6\,mm/9\textdegree & inside the range, not sampled \\
+    \cond{limit\_40\_60} & per-turn limits 40\,mm/60\textdegree & outside \\
+    \cond{tol\_tight} & success within 1.5\,mm, 8\textdegree & outside \\
+    \cond{obs\_noise} & Gaussian noise 1\,mm, 2\textdegree{} on the displayed target & never varied \\
+    \cond{decimals\_2} & numbers shown with two decimals & never varied \\
+    \cond{paraphrase} & held-out wording of prompt and labels & never varied \\
+    \cond{combined} & needle $\times 2$, start jitter, limits 12/18, held-out wording & never varied \\
+    \cond{far} & goals up to 110\,mm, 170\textdegree{} away (surrogate only) & outside \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+\paragraph{Policies.}
+The oracle; the untrained model with and without the hint; the two GRPO policies; the five supervised arms;
+and SurgicAI's BC and TD3+HER+BC policies. Each trained arm is a single run.
+
+\paragraph{Episode counts.}
+On the surrogate, 150 episodes per cell for the trained arms and the hint rows and 300 for the oracle, the
+untrained model and GRPO compact. In AMBF, 30 episodes per cell for the language-model policies and 50 for the
+oracle and the SurgicAI policies, which are evaluated under the reset shifts only since they have no prompt.
+
+\paragraph{Metrics.}
+Success with a Wilson 95\% interval~\cite{wilson1927interval}; turns per successful episode;
+SPL~\cite{anderson2018spl}, here success weighted by the oracle's turns over the turns taken; and the share of
+episodes in which the jaw was closed away from the target. For the world-model arm: state-estimation and
+transition-prediction accuracy (all six numbers within 0.5\,mm and 1\textdegree), and whether the prediction
+is consistent with the model's own stated perception and action.
+
+\paragraph{Surrogate fidelity.}
+The needle model was fitted on one set of seeds and tested on 50 held-out seeds per noise scale, with random
+action sequences that exceed the limits. Figure~\ref{fig:fidelity} shows the position error against AMBF. The
+mean is 0.3--0.9\,mm at reset and 0.7--1.8\,mm after three open-loop turns, well inside the 5\,mm success
+threshold. Running the oracle on the same 50 seeds in both, success agrees on every episode in 11 of 12
+conditions and on 98\% at \cond{needle\_x3}. The surrogate does not reproduce two effects: in AMBF the first
+observation after an episode that ended in a grasp is 3.5\,mm off on average because the needle is still
+settling, and one of 50 episodes at $\times 3$ noise shows a roll wrap-around.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.7\linewidth]{fig03_surrogate_fidelity.png}
+  \caption{Surrogate offset error against AMBF at reset and after one to three open-loop turns, for three
+  needle-noise scales.}
+  \label{fig:fidelity}
+\end{figure}
+
+% =====================================================================
+\section{Results}
+
+\subsection{GRPO training}
+
+Figure~\ref{fig:training} shows the two runs. With the compact prompt, validation success rises from 56\% to
+100\% within ten steps. With the hint it is 100\% before any update. A first run at a learning rate of
+$2\times10^{-5}$ collapsed after one update: the model stopped closing its answer tag, every episode scored
+zero and the gradient vanished. The compact run ended at step 32 of 60 when another job filled the shared GPU;
+the evaluated checkpoint is from step 30. The rag run completed 60 steps. In the rag run the number of turns
+per training episode rises from 2.3 to 5.9 while the return stays flat.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{fig04_training_curves.png}
+  \caption{GRPO training in AMBF. Validation uses 16 episodes from the fixed start scene.}
+  \label{fig:training}
+\end{figure}
+
+\subsection{Comparison with SurgicAI in distribution}
+
+Figure~\ref{fig:baselines} compares the methods on the 100 evaluation seeds. Both GRPO policies and both
+SurgicAI policies succeed on all 100. The untrained model succeeds on 49 with the compact prompt and on all
+100 with the hint, so GRPO training took the hint-free model from 49 to 100, although it trained only from the
+fixed start scene. The language-model policies move the gripper 35--38\,mm on average against 87\,mm (BC) and
+104\,mm (TD3+HER+BC). The GRPO policies need more low-level steps (91 and 93) than BC (57), TD3+HER+BC (74) or
+the untrained model (62), because they take 4.5--4.8 turns.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{fig05_baseline_comparison.png}
+  \caption{In-distribution comparison in AMBF on 100 random needle poses. Length and steps are over successful
+  episodes; bars show one standard deviation.}
+  \label{fig:baselines}
+\end{figure}
+
+\subsection{Generalisation across shifts}
+
+Figure~\ref{fig:heatmap} gives success on the surrogate for every policy and condition.
+
+\begin{itemize}
+  \item \textbf{The untrained model is fragile.} It scores 62\% in distribution, 7\% with small action limits
+  and 6\% on far targets, but 100\% under the held-out wording (Section~\ref{sec:discussion}).
+  \item \textbf{The hint alone is enough.} The untrained model with the hint scores 97--100\% on every shift.
+  \item \textbf{GRPO rag is the more robust GRPO policy.} It holds 95--100\% on every shift. GRPO compact
+  falls to 79\% at $\times 3$ needle noise, 78\% with limits of 6\,mm/9\textdegree{} and 83\% on far targets.
+  \item \textbf{The supervised offset policies generalise everywhere}, including to targets far outside the
+  training scene and to a wording they never saw.
+  \item \textbf{The 3--5\% lost at \cond{needle\_x3} is shared by the oracle} (96\%). In these episodes the
+  goal's yaw jumps by about 325\textdegree{} between reset and the first step, and SurgicAI's success test
+  compares raw angles.
+\end{itemize}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{fig06_success_by_shift.png}
+  \caption{Success rate by policy and shift condition on the surrogate.}
+  \label{fig:heatmap}
+\end{figure}
+
+\subsection{Confirmation in AMBF}
+
+Figure~\ref{fig:ambf} repeats the key cells in AMBF. At $\times 3$ needle noise the two supervised policies
+succeed in 30 of 30 episodes, against 90\% for BC and 68\% for TD3+HER+BC over 50 episodes; under start jitter
+the SurgicAI policies score 94\% and 56\%. With 30 episodes a 100\% cell has a 95\% interval of 89--100\%, so
+the differences among the language-model rows in AMBF are not resolved; the surrogate grid is the one with
+enough episodes to separate them.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{fig07_ambf_confirmation.png}
+  \caption{Success in AMBF with Wilson 95\% intervals. SurgicAI's state-based policies have no prompt, so
+  \cond{combined} does not apply to them.}
+  \label{fig:ambf}
+\end{figure}
+
+\subsection{Efficiency}
+
+Figure~\ref{fig:efficiency} shows turns, SPL and jaw behaviour in distribution. The oracle needs 2.75 turns.
+The supervised policies match it (2.73--2.79 turns, SPL 99--100\%) and never close the jaw away from the
+target. The GRPO policies need 4.49 and 4.77 turns (SPL 68\% and 65\%) and close the jaw away from the target
+in every episode. Figure~\ref{fig:qualitative} shows the final frame of one episode for four policies.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{fig08_efficiency.png}
+  \caption{Turns per successful episode (dotted line: oracle), SPL, and the share of episodes in which the jaw
+  was closed away from the target, in distribution on the surrogate.}
+  \label{fig:efficiency}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{fig09_qualitative.png}
+  \caption{Final AMBF frame of the same episode for four policies.}
+  \label{fig:qualitative}
+\end{figure}
+
+% =====================================================================
+\section{Ablation Study}
+
+\subsection{Observation, training data and world-model sections}
+
+Figure~\ref{fig:design} compares the five supervised arms on the three conditions where they differ.
+
+\begin{itemize}
+  \item \textbf{Offset against pose observation.} Trained on the approach scene only, the offset policy scores
+  100\% on far targets and the pose policy 43\%.
+  \item \textbf{Narrow against randomised data.} Randomisation takes the pose policy from 43\% to 99\% on far
+  targets. For the offset policy it removes closing the jaw away from the target under small limits (41\% of
+  episodes to 0\%) and raises SPL under large limits from 75\% to 97\%.
+  \item \textbf{World-model sections.} Adding perception and prediction to the randomised pose policy leaves
+  success unchanged and reduces closing the jaw away from the target under small limits from 5\% to 0\%.
+\end{itemize}
+
+Narrow training fixes the limits at 20\,mm and 30\textdegree, and the narrow policies behave as if they had
+memorised them: with limits of 40/60 they still move 20/30 per turn, and with limits of 6/9 they close the jaw
+in turns whose motion was clipped.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{fig10_design_ablation.png}
+  \caption{The five supervised arms on the conditions where the design choices show.}
+  \label{fig:design}
+\end{figure}
+
+\subsection{The expert hint at test time}
+
+Figure~\ref{fig:rag} changes the hint at test time without retraining.
+
+\begin{itemize}
+  \item \textbf{GRPO training with the hint did not improve on the untrained model with the hint.} Success is
+  the same within a few points, and the trained model needs 4.8 turns where the untrained one needs 2.0.
+  \item \textbf{GRPO rag works without its hint in distribution} (100\% in 3.6 turns), so it learned the task
+  and not only to copy. It needs the hint on far targets: 81\% without, 97\% with.
+  \item \textbf{A longer lookahead helps}: 3.9 turns at a lookahead of 30 against 5.2 at 5.
+  \item \textbf{The hint helps GRPO compact more than the policy trained with it.} Given a hint it never saw
+  in training, GRPO compact reaches 97--100\% on the four conditions tested in 2.8 turns in distribution.
+\end{itemize}
+
+An ablation over training steps was not possible, because the intermediate checkpoints were saved without a
+loadable model export.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{fig11_rag_ablation.png}
+  \caption{The expert hint removed, added, or given a different lookahead at test time.}
+  \label{fig:rag}
+\end{figure}
+
+% =====================================================================
+\section{Discussion, Limitations and Future Work}
+\label{sec:discussion}
+
+\subsection{Discussion}
+
+\paragraph{The observation decides generalisation.}
+With the offset as observation the task is the same computation at any distance, so a policy trained on one
+scene transfers. With poses the model has to subtract, and it learns to do so only over the range it saw.
+Randomisation repairs this, but the cheaper fix is to give the model the quantity its action consumes.
+
+\paragraph{World-model reasoning was accurate and did not raise success.}
+Figure~\ref{fig:wm} shows the accuracy of the stated perception and prediction. In distribution the state
+estimate is right on 96\% of turns and the prediction on 98\% of turns from the second on. Three readings of
+the figure matter. First, the errors in state estimation are subtraction slips of exactly 1.0 or 2.0 in one
+number, the kind of error tied to how small models handle
+digits~\cite{singh2024tokenization,yang2025nupa}. Second, prediction accuracy is 0\% under \cond{paraphrase}
+and \cond{combined} although the numbers are right: the model copies the observation's ``gripper open'' where
+the scorer expects ``jaw open''. Third, under \cond{obs\_noise} the statements are scored against the true
+state while the model sees the noisy one, so only the consistency series is meaningful there. Success was
+already at the oracle's level without these sections, so on this task they had no room to help.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{fig12_world_model_metrics.png}
+  \caption{World-model accuracy of the supervised pose policy with perception and prediction sections.}
+  \label{fig:wm}
+\end{figure}
+
+\paragraph{The metrics exposed two simulator effects.}
+Prediction accuracy on the first turn is 0\% in every condition. SurgicAI reports the grasp point at
+30\textdegree{} on the needle arc at reset and at a random 5--20\textdegree{} on every step, so the goal moves
+by 1.6\,mm and 11.5\textdegree{} on average after the first action, and nothing in the observation announces
+it. The second effect is the settling needle described under surrogate fidelity.
+
+\paragraph{The reward pays for longer episodes.}
+Figure~\ref{fig:return} plots return against turns for successful episodes. The correlation is 0.91 and 0.89
+for the two GRPO policies. Training taught them to rotate in one turn and move in the next, and to close and
+reopen the jaw: GRPO compact never moves and rotates in the same turn, where the untrained model always does.
+The per-turn format reward is a candidate cause, since it can be collected on every extra turn, which
+potential-based shaping~\cite{ng1999shaping} would not allow. We did not test this.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{fig13_return_vs_turns.png}
+  \caption{Episode return against number of turns among successful AMBF episodes.}
+  \label{fig:return}
+\end{figure}
+
+\paragraph{Prompt wording moves the untrained model by 38 points.}
+Without the hint the untrained model's first action is right, since it copies the offset. On the second turn
+it often repeats its first answer instead of reading the new offset: in 139 of 285 two-turn episodes in
+distribution. Under the held-out wording, where the \code{Last action:} line reads
+\code{Action just executed:}, it repeats in 20 of 300 and success goes from 62\% to 100\%, consistent with
+the sensitivity reported by Sclar et al.~\cite{sclar2024sensitivity}.
+
+\subsection{Limitations}
+
+\begin{itemize}
+  \item \textbf{One subtask.} All trained policies are for \emph{approach}. With the oracle only,
+  \emph{regrasp} and \emph{pullout} succeed in 30 of 30 AMBF episodes; \emph{place} fails at reset inside
+  SurgicAI, and \emph{insert} was not tried.
+  \item \textbf{One seed per arm.} Differences of a few points between arms are within what a second seed
+  could change.
+  \item \textbf{The supervised arms rely on an oracle} that exists because the observation contains the
+  answer. They show what the prompt designs can reach, not that reinforcement learning is unnecessary on tasks
+  without such an oracle.
+  \item \textbf{Text observations.} The model is told the target pose, as SurgicAI's state-based policies
+  are; it does not localise the needle from images.
+  \item \textbf{Small AMBF samples.} Thirty episodes per cell do not separate the language-model policies.
+  \item \textbf{GRPO, not VAGEN's main algorithm.} VAGEN trains with PPO and a bi-level advantage estimate; we
+  used GRPO. The compact run also stopped at step 32 of 60.
+  \item \textbf{No training curves for the supervised arms}, and no step ablation of the GRPO runs.
+\end{itemize}
+
+\subsection{Future work}
+
+\begin{itemize}
+  \item \textbf{Reward ablation.} Train GRPO on the surrogate with the format reward at 0.1 and at 0 to test
+  whether it causes the long episodes. The script is written and has not completed a training step.
+  \item \textbf{Hint and world model together}, world-model sections on the offset observation, and
+  augmentation with paraphrased prompts.
+  \item \textbf{More seeds}, to put intervals on the differences between arms.
+  \item \textbf{The other subtasks}, where no simple oracle exists and reinforcement learning has to do the
+  work.
+  \item \textbf{Image observations}, on a GPU large enough to train a vision-language model.
+  \item \textbf{Distance-aware retrieval and hint dropout}~\cite{sridhar2025regent}, and number formats
+  suited to small models~\cite{yang2025nupa}.
+\end{itemize}
+
+% =====================================================================
+\section{Conclusion}
+
+A 0.6B-parameter language model, reading the scene as text and acting through three motion primitives, reaches
+100\% success on SurgicAI's needle-approach benchmark after GRPO training in AMBF, level with SurgicAI's
+state-based policies and with shorter trajectories. What the model is shown mattered more than how it was
+trained: the offset observation generalised to every shift tested, the pose observation needed domain
+randomisation, and a retrieved expert hint made even the untrained model succeed. GRPO added robustness to the
+hint-free policy but also taught both policies to take almost twice as many turns as needed, and its return
+grew with episode length. Stating perception and prediction before acting was accurate and exposed two
+properties of the simulator, without changing success on a task that the simpler policies already solved.
+Under three times the needle noise in AMBF the supervised language-model policies kept 30 of 30 successes
+where SurgicAI's policies fell to 90\% and 68\%. These findings are for one subtask with one seed per policy;
+the subtasks without an oracle are where the approach still has to be tested.
+
+\bibliographystyle{unsrtnat}
+\bibliography{refs}
+
+\end{document}
